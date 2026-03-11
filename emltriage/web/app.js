@@ -835,51 +835,384 @@ function renderOverview() {
   `).join('') || '<p class="empty">No high-confidence indicators found</p>';
 }
 
+// ─────────────────────────────────────────────────────────────
+// AUTH HELPER FUNCTIONS
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Parse all Authentication-Results headers into a consolidated object
+ * Returns { spf, dkim, dmarc } each with { result, domain, ip, raw, ... }
+ */
+function parseAuthHeaders(headers, authData) {
+  const result = {
+    spf:   { result: 'none', domain: null, ip: null, hostname: null, mechanism: null, source: null, raw: null },
+    dkim:  { result: 'none', domain: null, selector: null, algorithm: null, signatures: [], source: null, raw: null },
+    dmarc: { result: 'none', domain: null, policy: null, spfAligned: null, dkimAligned: null, source: null, raw: null }
+  };
+
+  // ── 1. Try structured data from backend (parsed_results) ──
+  const parsed = authData?.parsed_results || [];
+  if (parsed.length > 0) {
+    // Prefer the last entry (closest to final recipient)
+    const entry = parsed[parsed.length - 1];
+    const results = entry?.results || [];
+    const spfR  = results.find(r => r.mechanism === 'spf');
+    const dkimR = results.find(r => r.mechanism === 'dkim');
+    const dmarcR = results.find(r => r.mechanism === 'dmarc');
+
+    if (spfR)  { result.spf.result  = spfR.result;   result.spf.source  = 'Authentication-Results'; }
+    if (dkimR) { result.dkim.result = dkimR.result;  result.dkim.source = 'Authentication-Results'; }
+    if (dmarcR){ result.dmarc.result= dmarcR.result; result.dmarc.source= 'Authentication-Results'; }
+    if (entry?.domain) result.dmarc.domain = entry.domain;
+  }
+
+  // ── 2. Supplement / override with raw headers ──
+  if (!headers || headers.length === 0) return result;
+
+  const authResultsHeaders = headers.filter(h => h.name.toLowerCase() === 'authentication-results');
+  const receivedSPFHeaders  = headers.filter(h => h.name.toLowerCase() === 'received-spf');
+  const dkimSigHeaders      = headers.filter(h => h.name.toLowerCase() === 'dkim-signature');
+  const returnPathHeader    = headers.find(h => h.name.toLowerCase() === 'return-path');
+
+  // Parse each Authentication-Results header
+  authResultsHeaders.forEach(h => {
+    const raw = (h.decoded_value || h.raw_value || '').replace(/\r?\n\s+/g, ' ');
+    result.spf.raw  = result.spf.raw  || (authResultsHeaders.length > 0 ? raw : null);
+    result.dkim.raw = result.dkim.raw || (authResultsHeaders.length > 0 ? raw : null);
+    result.dmarc.raw = result.dmarc.raw || (authResultsHeaders.length > 0 ? raw : null);
+
+    // SPF from Auth-Results
+    const spfMatch = raw.match(/spf=([\w]+)/i);
+    if (spfMatch && result.spf.result === 'none') {
+      result.spf.result = spfMatch[1].toLowerCase();
+      result.spf.source = 'Authentication-Results';
+      const spfDomainM = raw.match(/smtp\.mailfrom=([\w.\-@]+)/i) || raw.match(/envelope-from=([\w.\-@]+)/i);
+      if (spfDomainM) result.spf.domain = spfDomainM[1].replace(/^.*@/, '');
+      const spfIPM = raw.match(/client-ip=([\d.a-fA-F:]+)/i);
+      if (spfIPM) result.spf.ip = spfIPM[1];
+    }
+
+    // DKIM from Auth-Results
+    const dkimMatch = raw.match(/dkim=([\w]+)/i);
+    if (dkimMatch && result.dkim.result === 'none') {
+      result.dkim.result = dkimMatch[1].toLowerCase();
+      result.dkim.source = 'Authentication-Results';
+      const dkimDomMatch = raw.match(/header\.d=([\w.\-]+)/i) || raw.match(/dkim=\w+\s+\([^)]*\)\s+header\.d=([\w.\-]+)/i);
+      if (dkimDomMatch) result.dkim.domain = dkimDomMatch[1];
+      const selMatch = raw.match(/header\.s=([\w.\-]+)/i);
+      if (selMatch) result.dkim.selector = selMatch[1];
+    }
+
+    // DMARC from Auth-Results
+    const dmarcMatch = raw.match(/dmarc=([\w]+)/i);
+    if (dmarcMatch && result.dmarc.result === 'none') {
+      result.dmarc.result = dmarcMatch[1].toLowerCase();
+      result.dmarc.source = 'Authentication-Results';
+      const dmarcDomMatch = raw.match(/header\.from=([\w.\-]+)/i) || raw.match(/smtp\.helo=([\w.\-]+)/i);
+      if (dmarcDomMatch) result.dmarc.domain = dmarcDomMatch[1];
+      // Alignment hints
+      if (/reason="[^"]*dkim[^"]*pass/i.test(raw)) result.dmarc.dkimAligned = true;
+      if (/reason="[^"]*spf[^"]*pass/i.test(raw))  result.dmarc.spfAligned  = true;
+      if (/reason="[^"]*dkim[^"]*fail/i.test(raw)) result.dmarc.dkimAligned = false;
+      if (/reason="[^"]*spf[^"]*fail/i.test(raw))  result.dmarc.spfAligned  = false;
+    }
+  });
+
+  // Parse Received-SPF header (fallback / supplement)
+  if (receivedSPFHeaders.length > 0) {
+    const spfRaw = (receivedSPFHeaders[0].decoded_value || receivedSPFHeaders[0].raw_value || '').replace(/\r?\n\s+/g, ' ');
+    if (result.spf.result === 'none') {
+      result.spf.source = 'Received-SPF';
+      result.spf.raw    = spfRaw;
+      const rspfMatch = spfRaw.match(/^([\w]+)/i);
+      if (rspfMatch) result.spf.result = rspfMatch[1].toLowerCase();
+    }
+    if (!result.spf.ip) {
+      const ipM = spfRaw.match(/client-ip=([\d.a-fA-F:]+)/i) || spfRaw.match(/\(([\d.a-fA-F:]+)\)/);
+      if (ipM) result.spf.ip = ipM[1];
+    }
+    if (!result.spf.domain) {
+      const envM = spfRaw.match(/envelope-from=<[^@>]*@([^>]+)>/i) || spfRaw.match(/identity=([\w.\-]+)/i);
+      if (envM) result.spf.domain = envM[1];
+    }
+    if (!result.spf.hostname) {
+      const hM = spfRaw.match(/helo=([\w.\-]+)/i);
+      if (hM) result.spf.hostname = hM[1];
+    }
+  }
+
+  // Parse DKIM-Signature headers for technical detail
+  result.dkim.signatures = dkimSigHeaders.map(h => {
+    const raw = (h.decoded_value || h.raw_value || '').replace(/\r?\n\s+/g, ' ');
+    const d   = (raw.match(/d=([\w.\-]+)/i) || [])[1] || null;
+    const s   = (raw.match(/s=([\w.\-]+)/i) || [])[1] || null;
+    const a   = (raw.match(/a=([\w\-]+)/i)  || [])[1] || null;
+    return { domain: d, selector: s, algorithm: a, raw };
+  });
+
+  if (result.dkim.signatures.length > 0 && !result.dkim.domain) {
+    result.dkim.domain    = result.dkim.signatures[0].domain;
+    result.dkim.selector  = result.dkim.signatures[0].selector;
+    result.dkim.algorithm = result.dkim.signatures[0].algorithm;
+  }
+
+  // Return-Path domain for SPF context
+  if (returnPathHeader && !result.spf.domain) {
+    const rpVal = returnPathHeader.raw_value || '';
+    const rpDom = rpVal.match(/@([\w.\-]+)/i);
+    if (rpDom) result.spf.domain = rpDom[1];
+  }
+
+  // Infer DMARC alignment from SPF/DKIM results if not already known
+  const fromHeader = headers.find(h => h.name.toLowerCase() === 'from');
+  if (fromHeader) {
+    const fromDom = (fromHeader.raw_value || '').match(/@([\w.\-]+)/i);
+    if (fromDom) {
+      const fd = fromDom[1].toLowerCase();
+      if (result.dmarc.domain === null) result.dmarc.domain = fd;
+      if (result.dmarc.spfAligned  === null && result.spf.domain)
+        result.dmarc.spfAligned  = result.spf.domain.toLowerCase().includes(fd) || fd.includes(result.spf.domain.toLowerCase());
+      if (result.dmarc.dkimAligned === null && result.dkim.domain)
+        result.dmarc.dkimAligned = result.dkim.domain.toLowerCase().includes(fd) || fd.includes(result.dkim.domain.toLowerCase());
+    }
+  }
+
+  return result;
+}
+
+/** Return CSS class for a result string */
+function authResultClass(result) {
+  switch ((result || 'none').toLowerCase()) {
+    case 'pass':    return 'auth-pass';
+    case 'fail':    return 'auth-fail';
+    case 'softfail': return 'auth-softfail';
+    case 'neutral':  return 'auth-neutral';
+    case 'permerror':
+    case 'temperror': return 'auth-error';
+    default:         return 'auth-none';
+  }
+}
+
+/** Return icon for a result string */
+function authResultIcon(result) {
+  switch ((result || 'none').toLowerCase()) {
+    case 'pass':     return '✅';
+    case 'fail':     return '❌';
+    case 'softfail': return '⚠️';
+    case 'neutral':  return '⚪';
+    case 'permerror':
+    case 'temperror': return '🔴';
+    default:          return '⭕';
+  }
+}
+
+/** Determine overall risk level */
+function authOverallRisk(spfR, dkimR, dmarcR) {
+  const fail = (r) => ['fail','softfail','permerror','temperror'].includes((r||'').toLowerCase());
+  const none = (r) => ['none',''].includes((r||'').toLowerCase());
+  const pass = (r) => r?.toLowerCase() === 'pass';
+
+  if (pass(dmarcR) && pass(spfR) && pass(dkimR)) return { level: 'Bajo riesgo',  css: 'risk-low',  icon: '🟢' };
+  if (fail(dmarcR) && fail(spfR) && fail(dkimR)) return { level: 'Riesgo alto', css: 'risk-high', icon: '🔴' };
+  if (fail(dmarcR) || fail(spfR))                 return { level: 'Riesgo alto', css: 'risk-high', icon: '🔴' };
+  if (none(dkimR) && none(dmarcR))                return { level: 'Riesgo medio', css: 'risk-med',  icon: '🟡' };
+  if (fail(dkimR) || none(dmarcR))                return { level: 'Riesgo medio', css: 'risk-med',  icon: '🟡' };
+  return { level: 'Riesgo medio', css: 'risk-med',  icon: '🟡' };
+}
+
+/** Auto-interpretation text */
+function authInterpretation(spfR, dkimR, dmarcR) {
+  const p  = (r) => r?.toLowerCase() === 'pass';
+  const f  = (r) => ['fail','softfail'].includes((r||'').toLowerCase());
+  const n  = (r) => ['none',''].includes((r||'none').toLowerCase());
+
+  if (p(spfR) && p(dkimR) && p(dmarcR))
+    return 'La autenticación del remitente es consistente. SPF, DKIM y DMARC pasaron correctamente.';
+  if (f(dmarcR) && !p(spfR) && !p(dkimR))
+    return 'Autenticación comprometida: SPF, DKIM y DMARC fallaron. Alto riesgo de suplantación.';
+  if (p(spfR) && f(dmarcR))
+    return 'Aunque SPF pasó, DMARC falló. La identidad visible del remitente no fue correctamente alineada.';
+  if (p(spfR) && n(dkimR))
+    return 'SPF pasó pero no se encontró firma DKIM. La autenticación es parcial.';
+  if (n(spfR) && n(dkimR) && n(dmarcR))
+    return 'No se encontró evidencia de autenticación SPF, DKIM ni DMARC. El correo no puede verificarse.';
+  if (f(spfR))
+    return 'SPF falló: la IP remitente no está autorizada por la política del dominio evaluado.';
+  return 'Autenticación parcialmente verificada. Revisar detalles individuales.';
+}
+
+/** Render a collapsible raw evidence block */
+function rawEvidenceBlock(id, label, content) {
+  if (!content) return '';
+  const safeContent = String(content).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return `
+    <details class="auth-raw-evidence" style="margin-top:10px;">
+      <summary style="cursor:pointer;font-size:0.8rem;color:var(--text-secondary);">${label}</summary>
+      <pre style="font-size:0.73rem;white-space:pre-wrap;word-break:break-all;background:var(--panel-solid);padding:10px;border-radius:4px;border:1px solid var(--border);margin-top:6px;overflow-x:auto;">${safeContent}</pre>
+    </details>`;
+}
+
+// ─────────────────────────────────────────────────────────────
+// renderAuth — Enhanced Authentication Panel
+// ─────────────────────────────────────────────────────────────
 function renderAuth() {
   const container = document.getElementById('auth-content');
-  const data = state.data.auth_results || state.data.artifacts?.authentication;
+  const authData  = state.data.auth_results || state.data.artifacts?.authentication;
+  const headers   = state.data.artifacts?.headers || [];
 
-  if (!data) {
-    container.innerHTML = '<p class="empty">Load artifacts to view authentication results</p>';
+  if (!authData && headers.length === 0) {
+    container.innerHTML = '<p class="empty">Carga un archivo .eml para ver los resultados de autenticación</p>';
     return;
   }
 
+  const auth = parseAuthHeaders(headers, authData);
+  const spf  = auth.spf;
+  const dkim = auth.dkim;
+  const dmarc= auth.dmarc;
+
+  const risk = authOverallRisk(spf.result, dkim.result, dmarc.result);
+  const interp = authInterpretation(spf.result, dkim.result, dmarc.result);
+
+  // Helper: badge chip HTML
+  const chip = (label, res) => `
+    <div class="auth-panel-chip ${authResultClass(res)}">
+      <span class="auth-icon">${authResultIcon(res)}</span>
+      <span class="auth-mech">${label}</span>
+      <span class="auth-res">${res || 'none'}</span>
+    </div>`;
+
+  // Helper: detail row
+  const row = (label, val, extra='') =>
+    val ? `<div class="auth-detail-row"><span class="auth-detail-label">${label}</span><span class="auth-detail-val">${val}</span>${extra}</div>` : '';
+
   container.innerHTML = `
+    <style>
+      .auth-panel-chip { display:flex; align-items:center; gap:8px; padding:10px 16px; border-radius:8px; min-width:130px; }
+      .auth-panel-chip.auth-pass    { background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.3); }
+      .auth-panel-chip.auth-fail    { background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.3); }
+      .auth-panel-chip.auth-softfail{ background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.3); }
+      .auth-panel-chip.auth-neutral { background:rgba(148,163,184,0.12); border:1px solid rgba(148,163,184,0.3); }
+      .auth-panel-chip.auth-error   { background:rgba(220,38,38,0.15); border:1px solid rgba(220,38,38,0.4); }
+      .auth-panel-chip.auth-none    { background:rgba(100,116,139,0.1); border:1px solid rgba(100,116,139,0.25); }
+      .auth-icon  { font-size:1.1rem; }
+      .auth-mech  { font-weight:700; font-size:0.9rem; }
+      .auth-res   { font-size:0.8rem; text-transform:uppercase; color:var(--text-secondary); margin-left:auto; }
+      .auth-summary-bar { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; }
+      .auth-risk-badge  { display:inline-flex; align-items:center; gap:6px; padding:6px 14px; border-radius:20px; font-weight:600; font-size:0.85rem; }
+      .auth-risk-badge.risk-low  { background:rgba(34,197,94,0.15); color:#22c55e; border:1px solid rgba(34,197,94,0.4); }
+      .auth-risk-badge.risk-med  { background:rgba(245,158,11,0.15); color:#f59e0b; border:1px solid rgba(245,158,11,0.4); }
+      .auth-risk-badge.risk-high { background:rgba(239,68,68,0.15); color:#ef4444; border:1px solid rgba(239,68,68,0.4); }
+      .auth-section   { margin-top:var(--space-lg); }
+      .auth-detail-row{ display:flex; align-items:flex-start; gap:12px; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.875rem; }
+      .auth-detail-row:last-child { border-bottom:none; }
+      .auth-detail-label{ min-width:185px; color:var(--text-secondary); font-weight:500; flex-shrink:0; }
+      .auth-detail-val  { word-break:break-all; }
+      .auth-obs { font-size:0.82rem; color:var(--text-secondary); margin-top:10px; padding:10px 14px; background:rgba(0,113,227,0.06); border-left:3px solid var(--accent); border-radius:0 6px 6px 0; line-height:1.5; }
+      .auth-sub-sig { font-size:0.8rem; padding:6px 10px; margin-top:6px; background:var(--panel-solid); border-radius:4px; border:1px solid var(--border); }
+      .auth-raw-evidence summary:hover { color:var(--accent); }
+      .align-yes { color:#22c55e; font-weight:600; } .align-no  { color:#ef4444; font-weight:600; } .align-unk { color:#94a3b8; }
+    </style>
+
+    <!-- 1. AUTHENTICATION SUMMARY -->
     <div class="card">
-      <h3>Authentication Results</h3>
-      <table>
-        <thead>
-          <tr>
-            <th>Domain</th>
-            <th>SPF</th>
-            <th>DKIM</th>
-            <th>DMARC</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${(data.parsed_results || []).map(r => `
-            <tr>
-              <td>${r.domain}</td>
-              <td class="${r.results.find(x => x.mechanism === 'spf')?.result === 'pass' ? 'good' : 'danger'}">
-                ${r.results.find(x => x.mechanism === 'spf')?.result || 'none'}
-              </td>
-              <td class="${r.results.find(x => x.mechanism === 'dkim')?.result === 'pass' ? 'good' : 'danger'}">
-                ${r.results.find(x => x.mechanism === 'dkim')?.result || 'none'}
-              </td>
-              <td class="${r.results.find(x => x.mechanism === 'dmarc')?.result === 'pass' ? 'good' : 'danger'}">
-                ${r.results.find(x => x.mechanism === 'dmarc')?.result || 'none'}
-              </td>
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
+      <h3>🛡️ Resumen Ejecutivo de Autenticación</h3>
+      <div class="auth-summary-bar">
+        ${chip('SPF', spf.result)}
+        ${chip('DKIM', dkim.result)}
+        ${chip('DMARC', dmarc.result)}
+      </div>
+      <div style="margin-top:12px;">
+        <span style="font-size:0.85rem;color:var(--text-secondary);margin-right:8px;">Estado general:</span>
+        <span class="auth-risk-badge ${risk.css}">${risk.icon} ${risk.level}</span>
+      </div>
+      <div class="auth-obs" style="margin-top:14px;">${interp}</div>
     </div>
-    
-    <div class="card" style="margin-top: var(--space-lg)">
-      <h3>DKIM Verification</h3>
-      <p>${data.dkim_verified === true ? '✅ Signature cryptographically verified' :
-      data.dkim_verified === false ? '❌ Signature verification failed' :
-        '⚠️ Verification not performed'}</p>
+
+    <!-- 2. SPF ANALYSIS -->
+    <div class="card auth-section">
+      <h3>📬 Análisis SPF <span class="auth-panel-chip ${authResultClass(spf.result)}" style="display:inline-flex;padding:4px 10px;font-size:0.8rem;vertical-align:middle;margin-left:8px;">${authResultIcon(spf.result)} ${spf.result || 'none'}</span></h3>
+      <div style="margin-top:12px;">
+        ${row('Resultado', spf.result ? spf.result.toUpperCase() : 'None')}
+        ${row('Dominio evaluado (MAIL FROM)', spf.domain || 'No disponible')}
+        ${row('IP evaluada', spf.ip || 'No disponible')}
+        ${row('Hostname / Servidor', spf.hostname || 'No disponible')}
+        ${row('Header fuente', spf.source || 'No encontrado')}
+      </div>
+      <div class="auth-obs">
+        ${
+          spf.result === 'pass'     ? 'La infraestructura remitente fue autorizada por SPF. SPF valida la infraestructura que envió el mensaje, no necesariamente el dominio visible del remitente.' :
+          spf.result === 'fail'     ? 'SPF falló: la IP remitente no está autorizada por la política del dominio evaluado. Esto puede indicar spoofing o retransmisión no autorizada.' :
+          spf.result === 'softfail' ? 'SPF softfail: la IP no está explícitamente autorizada pero el dominio no rechaza el mensaje. Señal de posible problema de configuración.' :
+          spf.result === 'neutral'  ? 'SPF neutral: el dominio no emite afirmación sobre la IP. La autenticación no puede confirmarse.' :
+          spf.result === 'none'     ? 'No se encontró evidencia de validación SPF en los headers analizados.' :
+          'Estado SPF no determinado. Revisar headers de autenticación.'
+        }
+      </div>
+      ${rawEvidenceBlock('spf-raw', '🔍 Ver evidencia cruda (Received-SPF / Authentication-Results)', spf.raw)}
+    </div>
+
+    <!-- 3. DKIM ANALYSIS -->
+    <div class="card auth-section">
+      <h3>✍️ Análisis DKIM <span class="auth-panel-chip ${authResultClass(dkim.result)}" style="display:inline-flex;padding:4px 10px;font-size:0.8rem;vertical-align:middle;margin-left:8px;">${authResultIcon(dkim.result)} ${dkim.result || 'none'}</span></h3>
+      <div style="margin-top:12px;">
+        ${row('Resultado', dkim.result ? dkim.result.toUpperCase() : 'None')}
+        ${row('Dominio DKIM (d=)', dkim.domain || 'No disponible')}
+        ${row('Selector (s=)', dkim.selector || 'No disponible')}
+        ${row('Algoritmo', dkim.algorithm || 'No disponible')}
+        ${row('Firmas DKIM encontradas', String(dkim.signatures.length))}
+        ${row('Header fuente', dkim.source || 'No encontrado')}
+      </div>
+      ${ dkim.signatures.length > 1 ? `
+        <div style="margin-top:10px;font-size:0.85rem;font-weight:600;color:var(--text-secondary);">Detalle de firmas:</div>
+        ${dkim.signatures.map((sig, i) => `
+          <div class="auth-sub-sig">
+            Firma ${i+1}: d=${sig.domain || '?'} &nbsp;|&nbsp; s=${sig.selector || '?'} &nbsp;|&nbsp; a=${sig.algorithm || '?'}
+          </div>`).join('')}
+      ` : ''}
+      <div class="auth-obs">
+        ${
+          dkim.result === 'pass' ? 'La firma DKIM es válida y protege la integridad del mensaje. DKIM garantiza que partes del mensaje no fueron alteradas desde la firma.':
+          dkim.result === 'fail' ? 'La firma DKIM falló. El mensaje pudo haber sido modificado en tránsito o la firma no corresponde al dominio declarado.' :
+          dkim.signatures.length > 0 && dkim.result === 'none' ? 'Se encontró una o más firmas DKIM, pero no hay resultado de validación explícito en los headers de autenticación.' :
+          'No se encontró firma DKIM validada. Esto no confirma por sí solo que el mensaje sea fraudulento, pero reduce la confianza en su integridad.'
+        }
+      </div>
+      ${ dkim.signatures.length > 0 ? rawEvidenceBlock('dkim-raw', '🔍 Ver evidencia cruda (DKIM-Signature)', dkim.signatures[0].raw) : '' }
+    </div>
+
+    <!-- 4. DMARC ANALYSIS -->
+    <div class="card auth-section">
+      <h3>🏛️ Análisis DMARC <span class="auth-panel-chip ${authResultClass(dmarc.result)}" style="display:inline-flex;padding:4px 10px;font-size:0.8rem;vertical-align:middle;margin-left:8px;">${authResultIcon(dmarc.result)} ${dmarc.result || 'none'}</span></h3>
+      <div style="margin-top:12px;">
+        ${row('Resultado', dmarc.result ? dmarc.result.toUpperCase() : 'None')}
+        ${row('Dominio evaluado (Header From)', dmarc.domain || 'No disponible')}
+        ${row('Política DMARC', dmarc.policy || 'No detectada en headers')}
+        ${row('SPF alineado',
+          dmarc.spfAligned  === true  ? '<span class="align-yes">✅ Sí</span>' :
+          dmarc.spfAligned  === false ? '<span class="align-no">❌ No</span>'  :
+          '<span class="align-unk">— No determinado</span>'
+        )}
+        ${row('DKIM alineado',
+          dmarc.dkimAligned === true  ? '<span class="align-yes">✅ Sí</span>' :
+          dmarc.dkimAligned === false ? '<span class="align-no">❌ No</span>'  :
+          '<span class="align-unk">— No determinado</span>'
+        )}
+        ${row('Header fuente', dmarc.source || 'No encontrado')}
+      </div>
+      <div class="auth-obs">
+        ${
+          dmarc.result === 'pass' && (dmarc.spfAligned || dmarc.dkimAligned) ?
+            'DMARC pasó porque el dominio visible del remitente quedó alineado correctamente con ' + (dmarc.dkimAligned && dmarc.spfAligned ? 'SPF y DKIM' : dmarc.dkimAligned ? 'DKIM' : 'SPF') + '.' :
+          dmarc.result === 'pass' ?
+            'DMARC pasó correctamente.' :
+          dmarc.result === 'fail' ?
+            'DMARC falló por falta de alineación entre el dominio visible del remitente y los mecanismos SPF/DKIM. Esto es una señal importante de posible suplantación de identidad.' :
+          dmarc.result === 'none' ?
+            'No se encontró evidencia suficiente de evaluación DMARC en los headers. El dominio puede no publicar política DMARC o los headers no la exponen.' :
+            'Estado DMARC no determinado. Revisar los headers de autenticación.'
+        }
+      </div>
+      ${rawEvidenceBlock('dmarc-raw', '🔍 Ver evidencia cruda (Authentication-Results)', dmarc.raw)}
     </div>
   `;
 }
@@ -1026,36 +1359,190 @@ function renderAttachments() {
   `;
 }
 
+// ─────────────────────────────────────────────────────────────
+// HEADERS HELPER FUNCTIONS
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Decode MIME encoded-word strings: =?charset?B|Q?...?=
+ */
+function decodeMIMEWord(str) {
+  if (!str) return '';
+  return str.replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (match, charset, enc, encoded) => {
+    try {
+      if (enc.toUpperCase() === 'B') {
+        // Base64
+        const bytes = atob(encoded);
+        const arr = new Uint8Array(bytes.length);
+        for (let i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i);
+        return new TextDecoder(charset).decode(arr);
+      } else {
+        // Quoted-Printable
+        const qp = encoded.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+        return qp;
+      }
+    } catch(e) {
+      return match; // Return original if decode fails
+    }
+  });
+}
+
+/**
+ * Parse a RFC 5322 address string into array of { name, email }
+ * Handles: "Name <email>", "<email>", "email", multiple addresses
+ * and MIME encoded display names.
+ */
+function parseAddressList(raw) {
+  if (!raw) return [];
+  // Unfold and decode MIME words first
+  const decoded = decodeMIMEWord(String(raw).replace(/\r?\n\s+/g, ' ').trim());
+
+  const addresses = [];
+  // Split by comma, but not commas inside quotes or angle brackets
+  const parts = decoded.match(/(?:[^,"<]*(?:"[^"]*")?[^,"<]*(?:<[^>]*>)?)+/g) || [decoded];
+
+  parts.forEach(part => {
+    part = part.trim();
+    if (!part) return;
+
+    const angleMatch = part.match(/^(.*)\s*<([^>]+)>\s*$/);
+    if (angleMatch) {
+      const name  = decodeMIMEWord(angleMatch[1].trim().replace(/^"|"$/g, ''));
+      const email = angleMatch[2].trim();
+      addresses.push({ name: name || null, email });
+    } else if (part.includes('@')) {
+      addresses.push({ name: null, email: part.replace(/^"|"$/g, '').trim() });
+    }
+  });
+  return addresses;
+}
+
+/**
+ * Format address list as display string: Name <email>; Name2 <email2>
+ */
+function formatAddressList(raw) {
+  const addrs = parseAddressList(raw);
+  if (addrs.length === 0) return String(raw || '').trim();
+  return addrs.map(a => {
+    if (a.name) return `${a.name} &lt;${a.email}&gt;`;
+    return `&lt;${a.email}&gt;`;
+  }).join('; ');
+}
+
+/**
+ * Given all headers from the artifact, extract Received headers
+ * and return them sorted from OLDEST (origin) to NEWEST (destination).
+ *
+ * Email standards: the topmost Received header is the LAST hop (closest to recipient),
+ * and the bottommost is the FIRST hop (origin). So we reverse the array.
+ */
+function getSortedReceivedHeaders(headers) {
+  // Collect all Received headers in document order (top = newest, bottom = oldest)
+  const received = headers.filter(h => h.name.toLowerCase() === 'received');
+  // Reverse so index 0 = oldest hop (origin = Salto #1)
+  return [...received].reverse();
+}
+
+// ─────────────────────────────────────────────────────────────
+// renderHeaders — Enhanced Headers Panel
+// ─────────────────────────────────────────────────────────────
 function renderHeaders() {
   const container = document.getElementById('headers-content');
   const data = state.data.artifacts?.headers || [];
 
   if (data.length === 0) {
-    container.innerHTML = '<p class="empty">No headers found</p>';
+    container.innerHTML = '<p class="empty">No se encontraron headers en el archivo</p>';
     return;
   }
 
-  const importantHeaders = ['from', 'to', 'subject', 'date', 'message-id', 'authentication-results', 'received'];
+  // ── Separate Received from the rest ──
+  const receivedSorted = getSortedReceivedHeaders(data); // oldest first = Salto #1
+  const otherHeaders   = data.filter(h => h.name.toLowerCase() !== 'received');
+
+  // Important non-Received headers to highlight
+  const importantNames = ['from','to','subject','date','message-id','reply-to','x-originating-ip','authentication-results','received-spf','dkim-signature'];
+  const importantOther = otherHeaders.filter(h => importantNames.includes(h.name.toLowerCase()));
+  const allOther       = otherHeaders;
+
+  // ── Render Received "Salto" blocks ──
+  const seltosHTML = receivedSorted.length === 0
+    ? '<p class="empty" style="padding:16px;">No se encontraron headers Received</p>'
+    : receivedSorted.map((h, i) => {
+        const raw     = h.raw_value || h.decoded_value || '';
+        const safeRaw = raw.replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        // Try to extract from/by/timestamp for a quick summary
+        const fromM = raw.match(/from\s+([\w.\-\[\]:]+)/i);
+        const byM   = raw.match(/by\s+([\w.\-\[\]:]+)/i);
+        const datM  = raw.match(/;\s*(.+)$/);
+        const fromHost = fromM ? fromM[1] : null;
+        const byHost   = byM   ? byM[1]   : null;
+        const ts       = datM  ? datM[1].trim() : null;
+
+        return `
+          <div style="margin-bottom:14px; padding:14px 16px; background:var(--panel-solid); border-radius:8px; border:1px solid var(--border);">
+            <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+              <strong style="color:var(--accent);font-size:1rem;">Salto #${i + 1}</strong>
+              ${ i === 0 ? '<span style="font-size:0.73rem;padding:2px 8px;border-radius:12px;background:rgba(34,197,94,0.15);color:#22c55e;border:1px solid rgba(34,197,94,0.3);">Origen</span>' : '' }
+              ${ i === receivedSorted.length - 1 && receivedSorted.length > 1 ? '<span style="font-size:0.73rem;padding:2px 8px;border-radius:12px;background:rgba(0,113,227,0.15);color:var(--accent);border:1px solid rgba(0,113,227,0.3);">Destino</span>' : '' }
+            </div>
+            ${ fromHost || byHost ? `
+              <div style="font-size:0.83rem;color:var(--text-secondary);margin-bottom:6px;">
+                ${ fromHost ? `<span>De: <code style="color:var(--text-primary);">${fromHost}</code></span>` : '' }
+                ${ fromHost && byHost ? ' &rarr; ' : '' }
+                ${ byHost   ? `<span>Por: <code style="color:var(--text-primary);">${byHost}</code></span>` : '' }
+                ${ ts ? `<span style="margin-left:12px;color:var(--text-muted);font-size:0.76rem;">${ts}</span>` : '' }
+              </div>` : '' }
+            <details>
+              <summary style="cursor:pointer;font-size:0.78rem;color:var(--text-secondary);margin-top:4px;">Ver header completo</summary>
+              <pre style="font-size:0.73rem;white-space:pre-wrap;word-break:break-all;background:var(--bg);padding:10px;border-radius:4px;border:1px solid var(--border);margin-top:8px;overflow-x:auto;">${safeRaw}</pre>
+            </details>
+          </div>`;
+      }).join('');
+
+  // ── Render important special headers (From, To, Subject, etc.) ──
+  const specialHTML = importantOther.map(h => {
+    const name = h.name.toLowerCase();
+    let displayVal;
+
+    if (name === 'from' || name === 'to' || name === 'reply-to') {
+      // Show name + email
+      displayVal = formatAddressList(h.decoded_value || h.raw_value);
+    } else {
+      const val = (h.decoded_value || h.raw_value || '');
+      displayVal = decodeMIMEWord(String(val)).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }
+
+    return `
+      <div style="margin-bottom:10px;padding:12px 14px;background:var(--panel-solid);border-radius:6px;border:1px solid var(--border);">
+        <strong style="color:var(--accent);font-size:0.9rem;">${h.name}:</strong>
+        <div style="margin-top:6px;font-size:0.875rem;word-break:break-all;line-height:1.5;">${displayVal}</div>
+      </div>`;
+  }).join('');
+
+  // ── Raw all headers ──
+  const rawAll = data.map(h => `${h.name}: ${h.raw_value}`).join('\n');
 
   container.innerHTML = `
+    <!-- Saltos de red -->
     <div class="card">
-      <h3>Important Headers</h3>
-      <div class="headers-list">
-        ${data.filter(h => importantHeaders.includes(h.name.toLowerCase())).map(h => `
-          <div class="header-item" style="margin-bottom: var(--space-md); padding: var(--space-md); background: var(--panel-solid); border-radius: 6px; border: 1px solid var(--border)">
-            <strong style="color: var(--accent);">${h.name}:</strong>
-            <div style="margin-top: var(--space-xs); font-family: var(--font-mono); font-size: 0.875rem; word-break: break-all;">
-              ${h.decoded_value || h.raw_value}
-            </div>
-          </div>
-        `).join('')}
+      <h3>📡 Saltos de Red (Origen → Destino)</h3>
+      <p style="font-size:0.8rem;color:var(--text-secondary);margin-bottom:12px;">Salto #1 es el origen más antiguo del mensaje. El último salto es el más cercano al buzón del destinatario.</p>
+      ${seltosHTML}
+    </div>
+
+    <!-- Headers importantes -->
+    <div class="card" style="margin-top:var(--space-lg);">
+      <h3>📋 Headers Principales</h3>
+      <div class="headers-list" style="margin-top:12px;">
+        ${specialHTML || '<p class="empty">Sin headers adicionales destacados</p>'}
       </div>
     </div>
-    
-    <div class="card" style="margin-top: var(--space-lg)">
-      <h3>All Headers (Raw)</h3>
-      <div id="raw-headers-box" style="background: var(--panel-solid); padding: var(--space-md); border-radius: 6px; overflow-x: auto; font-size: 0.75rem; max-height: 300px; white-space: pre-wrap; font-family: var(--font-mono); border: 1px solid var(--border)">${data.map(h => `${h.name}: ${h.raw_value}`).join('\n')}</div>
-      <button class="btn" style="margin-top: var(--space-md);" onclick="copyToClipboard(document.getElementById('raw-headers-box').textContent)">Copy Raw Headers</button>
+
+    <!-- All raw headers -->
+    <div class="card" style="margin-top:var(--space-lg);">
+      <h3>📄 Todos los Headers (Raw)</h3>
+      <div id="raw-headers-box" style="background:var(--panel-solid);padding:var(--space-md);border-radius:6px;overflow-x:auto;font-size:0.73rem;max-height:320px;white-space:pre-wrap;font-family:var(--font-mono);border:1px solid var(--border);">${rawAll.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</div>
+      <button class="btn" style="margin-top:var(--space-md);" onclick="copyToClipboard(document.getElementById('raw-headers-box').textContent)">Copiar headers</button>
     </div>
   `;
 }
