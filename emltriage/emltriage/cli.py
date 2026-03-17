@@ -11,7 +11,7 @@ from rich.table import Table
 from rich.text import Text
 
 from emltriage.core.manifest import create_manifest
-from emltriage.core.parser import create_iocs_json, parse_eml_file
+from emltriage.core.parser import create_iocs_json, parse_email_file
 from emltriage.core.redact import redact_artifacts
 from emltriage.core.models import AnalysisMode, IOCsExtracted
 from emltriage.core.io import save_artifacts, save_iocs, save_auth_results
@@ -29,7 +29,7 @@ logger = get_logger(__name__)
 
 @app.command()
 def analyze(
-    eml_file: Path = typer.Argument(..., help="Path to .eml file"),
+    eml_file: Path = typer.Argument(..., help="Path to email file (.eml or .msg)"),
     output: Path = typer.Option(..., "--output", "-o", help="Output directory"),
     mode: AnalysisMode = typer.Option(
         AnalysisMode.TRIAGE,
@@ -87,7 +87,7 @@ def analyze(
         help="Verbose output",
     ),
 ) -> None:
-    """Analyze a single EML file."""
+    """Analyze a single email file (.eml or .msg)."""
     # Configure logging
     configure_logging(level="DEBUG" if verbose else "INFO")
     
@@ -96,8 +96,10 @@ def analyze(
         console.print(f"[red]Error: File not found: {eml_file}[/red]")
         raise typer.Exit(1)
     
-    if not eml_file.suffix.lower() == '.eml':
-        console.print(f"[yellow]Warning: File does not have .eml extension: {eml_file}[/yellow]")
+    if eml_file.suffix.lower() not in {'.eml', '.msg'}:
+        console.print(
+            f"[yellow]Warning: File extension is not .eml/.msg: {eml_file}[/yellow]"
+        )
     
     # Create output directory
     output.mkdir(parents=True, exist_ok=True)
@@ -110,7 +112,7 @@ def analyze(
     if exclude_brands:
         excluded_brands_list = [b.strip() for b in exclude_brands.split(',')]
     
-    artifacts = parse_eml_file(
+    artifacts = parse_email_file(
         file_path=eml_file,
         output_dir=output,
         mode=mode,
@@ -239,21 +241,21 @@ def batch(
     jsonl: bool = typer.Option(False, "--jsonl", help="Output as JSONL"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
 ) -> None:
-    """Batch analyze multiple EML files."""
+    """Batch analyze multiple email files (.eml/.msg)."""
     configure_logging(level="DEBUG" if verbose else "INFO")
     
     # Find files
     if input_path.is_dir():
-        eml_files = list(input_path.glob("**/*.eml"))
+        eml_files = list(input_path.glob("**/*.eml")) + list(input_path.glob("**/*.msg"))
     else:
         # Treat as glob pattern
         eml_files = list(Path.cwd().glob(str(input_path)))
     
     if not eml_files:
-        console.print("[red]No .eml files found[/red]")
+        console.print("[red]No .eml/.msg files found[/red]")
         raise typer.Exit(1)
     
-    console.print(f"[cyan]Found {len(eml_files)} EML files[/cyan]")
+    console.print(f"[cyan]Found {len(eml_files)} email files[/cyan]")
     
     # Process each file
     results = []
@@ -264,7 +266,7 @@ def batch(
         file_output.mkdir(parents=True, exist_ok=True)
         
         try:
-            artifacts = parse_eml_file(
+            artifacts = parse_email_file(
                 file_path=eml_file,
                 output_dir=file_output,
                 mode=mode,

@@ -4,6 +4,8 @@
 
 emltriage is a powerful, evidence-first email analysis tool designed for Digital Forensics and Incident Response (DFIR) workflows. It provides deterministic extraction of email artifacts, structured output with cryptographic verification, and an AI-assisted narrative layer that strictly adheres to evidence discipline.
 
+Supported input formats: `.eml` and Microsoft Outlook `.msg`.
+
 ## 🚀 Quick Start (3 Options)
 
 ### Option 1: One-Line Install (Recommended)

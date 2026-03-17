@@ -18,3 +18,4 @@ xxhash>=3.4.0
 requests>=2.31.0
 pyyaml>=6.0.1
 rapidfuzz>=3.0.0
+msg-parser>=1.2.0

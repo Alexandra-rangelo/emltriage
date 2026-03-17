@@ -268,8 +268,17 @@ class CaseMetadata(BaseModel):
     tool_name: str = Field(default="emltriage", description="Tool name")
     tool_version: str = Field(default="0.1.0", description="Tool version")
     input_filename: str = Field(..., description="Input filename")
+    input_format: str = Field(default="eml", description="Input format: eml or msg")
     input_hash_sha256: str = Field(..., description="SHA256 of input file")
     input_size: int = Field(..., description="Input file size in bytes")
+    transport_headers_available: bool = Field(
+        default=True,
+        description="Whether transport-level headers (Received/Auth) were available",
+    )
+    parsing_warnings: list[str] = Field(
+        default_factory=list,
+        description="Non-fatal parsing warnings for partial/format-specific inputs",
+    )
     analysis_mode: AnalysisMode = Field(..., description="Analysis mode used")
     offline_mode: bool = Field(default=True, description="Whether offline mode was used")
     redact_mode: bool = Field(default=False, description="Whether redaction was applied")

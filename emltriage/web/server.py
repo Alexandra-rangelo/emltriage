@@ -6,7 +6,13 @@ from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
-from emltriage.core.parser import parse_eml_file, create_iocs_json
+from emltriage.core.parser import (
+    InvalidMsgFileError,
+    MessageParseError,
+    UnsupportedEmailFormatError,
+    create_iocs_json,
+    parse_email_file,
+)
 from emltriage.core.models import AnalysisMode
 from emltriage.cti import CTIEngine, CTIProviderType
 
@@ -16,10 +22,14 @@ app = FastAPI(title="emltriage Backend")
 # Define base path relative to this file
 BASE_DIR = Path(__file__).parent.absolute()
 
+
+def _validate_upload_extension(filename: str) -> None:
+    if not filename or not filename.lower().endswith((".eml", ".msg")):
+        raise HTTPException(status_code=400, detail="Only .eml and .msg files are supported")
+
 @app.post("/api/analyze")
 async def analyze_eml(file: UploadFile = File(...), vt_api_key: str = Form(None)):
-    if not file.filename.endswith('.eml'):
-        raise HTTPException(status_code=400, detail="Only .eml files are supported")
+    _validate_upload_extension(file.filename)
 
     # Create a temporary directory for analysis
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -34,7 +44,7 @@ async def analyze_eml(file: UploadFile = File(...), vt_api_key: str = Form(None)
 
         try:
             # Run analysis
-            artifacts = parse_eml_file(
+            artifacts = parse_email_file(
                 file_path=eml_path,
                 output_dir=output_path,
                 mode=AnalysisMode.TRIAGE,
@@ -55,6 +65,8 @@ async def analyze_eml(file: UploadFile = File(...), vt_api_key: str = Form(None)
 
             return JSONResponse(content=response_data)
 
+        except (InvalidMsgFileError, UnsupportedEmailFormatError, MessageParseError) as e:
+            raise HTTPException(status_code=422, detail=str(e))
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -62,8 +74,7 @@ async def analyze_eml(file: UploadFile = File(...), vt_api_key: str = Form(None)
 
 @app.post("/api/analyze/cti")
 async def analyze_eml_cti(file: UploadFile = File(...), vt_api_key: str = Form(None)):
-    if not file.filename.endswith('.eml'):
-        raise HTTPException(status_code=400, detail="Only .eml files are supported")
+    _validate_upload_extension(file.filename)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -75,7 +86,7 @@ async def analyze_eml_cti(file: UploadFile = File(...), vt_api_key: str = Form(N
             shutil.copyfileobj(file.file, buffer)
 
         try:
-            artifacts = parse_eml_file(
+            artifacts = parse_email_file(
                 file_path=eml_path,
                 output_dir=output_path,
                 mode=AnalysisMode.TRIAGE,
@@ -185,6 +196,8 @@ async def analyze_eml_cti(file: UploadFile = File(...), vt_api_key: str = Form(N
                 response_data["cti"] = cti_data
 
             return JSONResponse(content=response_data)
+        except (InvalidMsgFileError, UnsupportedEmailFormatError, MessageParseError) as e:
+            raise HTTPException(status_code=422, detail=str(e))
         except Exception as e:
             import traceback
             traceback.print_exc()

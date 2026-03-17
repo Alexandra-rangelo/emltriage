@@ -503,15 +503,16 @@ function initializeEventListeners() {
 // File Handling
 function handleFiles(files) {
   const fileList = Array.from(files);
+  const fileNameLower = (f) => (f.name || '').toLowerCase();
 
-  // Separate JSON and EML files
-  const jsonFiles = fileList.filter(f => f.name.endsWith('.json'));
-  const emlFiles = fileList.filter(f => f.name.endsWith('.eml'));
+  // Separate JSON and email files
+  const jsonFiles = fileList.filter(f => fileNameLower(f).endsWith('.json'));
+  const emailFiles = fileList.filter(f => fileNameLower(f).endsWith('.eml') || fileNameLower(f).endsWith('.msg'));
 
-  // Handle EML files - upload to backend
-  if (emlFiles.length > 0) {
-    const file = emlFiles[0];
-    uploadEML(file);
+  // Handle .eml/.msg files - upload to backend
+  if (emailFiles.length > 0) {
+    const file = emailFiles[0];
+    uploadMessage(file);
     return;
   }
 
@@ -568,7 +569,7 @@ function handleFiles(files) {
   });
 }
 
-async function uploadEML(file) {
+async function uploadMessage(file) {
   showToast(`Analyzing ${file.name}...`, 'info');
   elements.fileStatus.querySelector('.status-text').textContent = 'Analyzing...';
 
@@ -1061,7 +1062,7 @@ function renderAuth() {
   const headers   = state.data.artifacts?.headers || [];
 
   if (!authData && headers.length === 0) {
-    container.innerHTML = '<p class="empty">Carga un archivo .eml para ver los resultados de autenticación</p>';
+    container.innerHTML = '<p class="empty">Carga un archivo .eml/.msg para ver los resultados de autenticacion</p>';
     return;
   }
 
@@ -1907,7 +1908,12 @@ function renderRouting() {
   container.innerHTML = '';
 
   if (routingData.length === 0) {
-    container.innerHTML = '<div style="text-align: center; padding-top: 50px; color: var(--text-secondary);">No routing data found</div>';
+    const inputFormat = state.data?.artifacts?.metadata?.input_format;
+    if (inputFormat === 'msg') {
+      container.innerHTML = '<div style="text-align: center; padding-top: 50px; color: var(--text-secondary);">Este archivo .msg no contiene headers de transporte suficientes para construir la ruta</div>';
+    } else {
+      container.innerHTML = '<div style="text-align: center; padding-top: 50px; color: var(--text-secondary);">No routing data found</div>';
+    }
     return;
   }
 
